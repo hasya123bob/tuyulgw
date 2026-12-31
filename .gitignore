@@ -1,0 +1,11 @@
+.env
+cookies_ig.json
+cookies_pr.json
+profil_browser/
+venv/
+__pycache__/
+*.pyc
+state_harian.json
+logs.json
+tasks.json
+debug_*.png
