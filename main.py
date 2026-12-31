@@ -54,6 +54,7 @@ IG_URL = "https://www.instagram.com/"
 
 HEADLESS_NO_POPUP = os.getenv("HEADLESS_NO_POPUP", "true").strip().lower() in ("1", "true", "yes")
 AUTO_FOLLOW_ENABLED = os.getenv("AUTO_FOLLOW_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+AUTO_LIKE_ENABLED = os.getenv("AUTO_LIKE_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 MAX_REPEAT_SAME_TARGET = int(os.getenv("MAX_REPEAT_SAME_TARGET", "2"))
 STUCK_SLEEP_MIN = int(os.getenv("STUCK_SLEEP_MIN", "60"))
 STUCK_SLEEP_MAX = int(os.getenv("STUCK_SLEEP_MAX", "120"))
@@ -249,7 +250,6 @@ def loop_poller_telegram() -> None:
     if not TELE_BOT_TOKEN or not TELE_CHAT_ID:
         return
 
-    # Ambil offset awal agar tidak membalas pesan lama saat start
     try:
         init_url = f"https://api.telegram.org/bot{TELE_BOT_TOKEN}/getUpdates?timeout=1"
         with request.urlopen(init_url, timeout=10) as resp:
@@ -353,6 +353,16 @@ def normalisasi_url_ig(raw_url: str) -> str:
 
 
 def ekstrak_url_ig_dari_teks(teks: str) -> str:
+    match_post = re.search(
+        r"(?:https?://)?(?:www\.)?instagram\.com/(?:p|reel|reels)/([A-Za-z0-9._-]+)/?",
+        teks,
+        re.I,
+    )
+    if match_post:
+        segmen = match_post.group(1)
+        jalur = "reel" if match_post.group(0).lower().find("/reel") != -1 else "p"
+        return normalisasi_url_ig(f"https://www.instagram.com/{jalur}/{segmen}/")
+
     match_url = re.search(
         r"(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._-]+)/?",
         teks,
@@ -372,7 +382,7 @@ def ekstrak_url_ig_dari_teks(teks: str) -> str:
     return ""
 
 
-def ambil_url_target_ig(page) -> str:
+def ambil_teks_panel_tugas(page) -> str:
     panel = page.locator("div").filter(
         has_text=re.compile(r"(Tugas sedang dikerjakan|Sedang dikerjakan)", re.I)
     )
@@ -381,15 +391,33 @@ def ambil_url_target_ig(page) -> str:
             teks = panel.nth(idx).inner_text(timeout=1500)
         except Exception:
             continue
-        if 15 < len(teks) < 1200:
-            url = ekstrak_url_ig_dari_teks(teks)
-            if url:
-                return url
+        if 15 < len(teks) < 1500:
+            return teks
+    return ""
+
+
+def deteksi_jenis_tugas_pr(page) -> str:
+    """Kembalikan 'like', 'follow', atau 'unknown' berdasarkan instruksi tugas aktif."""
+    teks = ambil_teks_panel_tugas(page)
+    if teks:
+        if re.search(r"(beri\s+suka|suka\s+di\s+instagram|\blike\b)", teks, re.I):
+            return "like"
+        if re.search(r"(ikuti|\bfollow\b)", teks, re.I):
+            return "follow"
+    return "unknown"
+
+
+def ambil_url_target_ig(page) -> str:
+    teks_panel = ambil_teks_panel_tugas(page)
+    if teks_panel:
+        url = ekstrak_url_ig_dari_teks(teks_panel)
+        if url:
+            return url
 
     anchors = page.locator("a[href*='instagram.com']")
     for i in range(anchors.count()):
         href = (anchors.nth(i).get_attribute("href") or "").strip()
-        if "instagram.com/" in href and "/p/" not in href and "/reel/" not in href:
+        if "instagram.com/" in href:
             norm = normalisasi_url_ig(href)
             if "/prsocial.app/" not in norm.lower():
                 return norm
@@ -462,6 +490,82 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
         return False
     except Exception as e:
         print(f"[WARN] Gagal auto-follow otomatis: {e}")
+        return False
+    finally:
+        try:
+            ig_page.close()
+        except Exception:
+            pass
+        if not HEADLESS_NO_POPUP:
+            pr_page.bring_to_front()
+
+
+def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
+    ig_page = context.new_page()
+    try:
+        print(f"[AUTO-LIKE] Membuka {target_url} ...")
+        ig_page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+        jeda_acak(3.0, 5.0)
+
+        if "accounts/login" in ig_page.url.lower():
+            print("[WARN] Akun Instagram diarahkan ke halaman login.")
+            return False
+
+        teks_halaman = ""
+        try:
+            teks_halaman = ig_page.locator("body").inner_text(timeout=2000)
+        except Exception:
+            pass
+
+        if re.search(
+            r"(Sorry, this page isn't available|Halaman ini tidak tersedia|This account is private)",
+            teks_halaman,
+            re.I,
+        ):
+            print("[WARN] Postingan/akun Instagram tidak tersedia atau privat.")
+            return False
+
+        sudah_like = ig_page.locator(
+            "svg[aria-label='Unlike'], svg[aria-label='Batalkan suka']"
+        )
+        for i in range(sudah_like.count()):
+            svg_el = sudah_like.nth(i)
+            try:
+                if svg_el.is_visible():
+                    print("[INFO] Postingan sudah berstatus Like.")
+                    jeda_acak(1.0, 2.0)
+                    return True
+            except Exception:
+                continue
+
+        kandidat_like = ig_page.locator(
+            "svg[aria-label='Like'], svg[aria-label='Suka']"
+        )
+        for i in range(kandidat_like.count()):
+            svg_el = kandidat_like.nth(i)
+            try:
+                if not svg_el.is_visible():
+                    continue
+                btn_parent = svg_el.locator("xpath=ancestor::*[@role='button' or self::button][1]")
+                target_klik = btn_parent if btn_parent.count() > 0 else svg_el
+                jeda_acak(1.2, 2.5)
+                target_klik.scroll_into_view_if_needed()
+                target_klik.click()
+                print(f"[OK] Mengklik Like pada {target_url}.")
+                jeda_acak(2.5, 4.0)
+                return True
+            except Exception:
+                continue
+
+        try:
+            ig_page.screenshot(path=str(DEBUG_IG_SHOT))
+        except Exception:
+            pass
+
+        print("[WARN] Tombol Like tidak ditemukan.")
+        return False
+    except Exception as e:
+        print(f"[WARN] Gagal auto-like otomatis: {e}")
         return False
     finally:
         try:
@@ -605,10 +709,11 @@ def jalankan() -> None:
 
                     if page.get_by_text(re.compile(r"Sedang dikerjakan", re.I)).is_visible():
                         print("\n[DAPAT TUGAS] Status: Sedang dikerjakan.")
+                        jenis_tugas = deteksi_jenis_tugas_pr(page)
                         target_url = ambil_url_target_ig(page)
 
                         if target_url:
-                            print(f"Target: {target_url}")
+                            print(f"Jenis: {jenis_tugas} | Target: {target_url}")
 
                             if target_url in skipped_targets:
                                 print(f"[SKIP] {target_url} sudah ditandai gagal sebelumnya.")
@@ -630,11 +735,20 @@ def jalankan() -> None:
 
                         klik_lanjutkan_jika_ada(page)
 
-                        berhasil_follow = False
-                        if AUTO_FOLLOW_ENABLED and target_url:
-                            berhasil_follow = follow_otomatis_ig(context, page, target_url)
+                        berhasil_aksi = False
+                        if target_url:
+                            if jenis_tugas == "like":
+                                if AUTO_LIKE_ENABLED:
+                                    berhasil_aksi = like_otomatis_ig(context, page, target_url)
+                                else:
+                                    print("[INFO] AUTO_LIKE_ENABLED nonaktif, melewati tugas like.")
+                            else:
+                                if AUTO_FOLLOW_ENABLED:
+                                    berhasil_aksi = follow_otomatis_ig(context, page, target_url)
+                                else:
+                                    print("[INFO] AUTO_FOLLOW_ENABLED nonaktif, melewati tugas follow.")
 
-                        if not berhasil_follow:
+                        if not berhasil_aksi:
                             if target_url:
                                 skipped_targets.add(target_url)
                                 catat_skip_target(target_url)
