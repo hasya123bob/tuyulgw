@@ -803,7 +803,7 @@ def jalankan() -> None:
             f"queued={svc.get('queued')} | delay={min_delay_periksa}s"
         )
         if int(svc.get("available", 0)) <= 0:
-            print("[INFO] Tidak ada slot tugas tersedia di API saat ini.")
+            print("[SLOT PENUH] Tidak ada slot tugas tersedia di API saat ini.")
             kirim_status_dan_pendapatan("Berjalan", pendapatan_terakhir, paksa=True)
             _stop_poller.set()
             return
@@ -853,16 +853,19 @@ def jalankan() -> None:
                         try:
                             page.reload(wait_until="domcontentloaded", timeout=30000)
                             jeda_acak(2.0, 3.5)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            print(f"[LOG WARN] Gagal reload setelah update cookie: {e}")
                         continue
 
                     if page.get_by_text(re.compile(r"Semua slot sudah terisi", re.I)).is_visible():
+                        print("[SLOT PENUH] Semua slot sudah terisi.")
                         if tunggu_dan_klik_berikutnya(page):
+                            print("[INFO] Mengklik 'Tugas berikutnya'...")
                             jeda_acak(1.5, 2.5)
                             continue
 
                     if page.get_by_text(re.compile(r"Sedang ditinjau", re.I)).is_visible():
+                        print("[INFO] Tugas berstatus 'Sedang ditinjau', mencoba tugas berikutnya...")
                         if tunggu_dan_klik_berikutnya(page):
                             jeda_acak(2.0, 3.5)
                             continue
@@ -880,6 +883,7 @@ def jalankan() -> None:
                                 if lewati_atau_batal_tugas(page, simpan_shot=False):
                                     continue
                                 tidur = random.randint(STUCK_SLEEP_MIN, STUCK_SLEEP_MAX)
+                                print(f"[WARN] Gagal lewati tugas berulang, tidur {tidur}s lalu reload...")
                                 time.sleep(tidur)
                                 page.reload(wait_until="domcontentloaded", timeout=30000)
                                 jeda_acak(2.0, 4.0)
@@ -939,8 +943,8 @@ def jalankan() -> None:
                                 time.sleep(tidur)
                                 try:
                                     page.reload(wait_until="domcontentloaded", timeout=30000)
-                                except Exception:
-                                    pass
+                                except Exception as e:
+                                    print(f"[LOG WARN] Gagal reload: {e}")
                             continue
 
                         rate_limit_hits = 0
@@ -969,10 +973,22 @@ def jalankan() -> None:
 
                     btn_mulai = page.get_by_role("button", name=re.compile(r"Mulai\s*·\s*\$", re.I))
                     if btn_mulai.count() > 0 and btn_mulai.first.is_visible():
-                        print(f"[INFO] Mengklik: {btn_mulai.first.inner_text().strip()}")
+                        label_mulai = btn_mulai.first.inner_text().strip()
+                        print(f"[INFO] Mengklik: {label_mulai}")
                         jeda_acak(1.5, 3.0)
                         btn_mulai.first.click()
                         jeda_acak(2.0, 3.5)
+
+                        try:
+                            teks_body = page.locator("body").inner_text(timeout=2000)
+                            if re.search(
+                                r"(slot\s*penuh|semua\s*slot|tidak\s*ada\s*tugas|no\s*tasks|limit)",
+                                teks_body,
+                                re.I,
+                            ):
+                                print("[SLOT PENUH] Terdeteksi notifikasi slot penuh/tugas habis di halaman PR.SOCIAL.")
+                        except Exception as e:
+                            print(f"[LOG WARN] Gagal membaca teks status setelah klik Mulai: {e}")
                         continue
 
                     # Jika mode realtime aktif, cek update status/pendapatan sesuai interval
@@ -987,17 +1003,18 @@ def jalankan() -> None:
                     time.sleep(2.0)
 
                 except KeyboardInterrupt:
-                    print("\nDihentikan oleh pengguna.")
+                    print("\n[EXIT] Dihentikan oleh pengguna.")
                     kirim_status_dan_pendapatan("Dihentikan", pendapatan_terakhir, paksa=True)
                     break
-                except PlaywrightTimeout:
-                    print("[WARN] Timeout menunggu elemen, mencoba ulang...")
+                except PlaywrightTimeout as e:
+                    print(f"[WARN] Timeout menunggu elemen: {e}")
                     time.sleep(2)
                 except Exception as e:
-                    print(f"[ERROR] {e}")
+                    print(f"[ERROR] Terjadi kesalahan di loop utama: {type(e).__name__}: {e}")
                     status_aktif = "Error"
                     kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
                     if HEADLESS_NO_POPUP:
+                        print("[EXIT] Keluar dari loop karena mode headless aktif setelah error.")
                         break
                     pilihan = input("Tekan Enter untuk lanjut atau ketik 'q' untuk keluar: ").strip().lower()
                     if pilihan == "q":
