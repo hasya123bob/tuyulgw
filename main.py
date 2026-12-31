@@ -168,6 +168,9 @@ def cek_layanan_api(service_id: int = TARGET_SERVICE_ID) -> dict | None:
         )
         resp.raise_for_status()
         payload = resp.json()
+        if isinstance(payload, dict) and payload.get("error"):
+            print(f"[API WARN] Error dari API: {payload.get('error')}")
+            return None
         for svc in payload.get("services", []):
             if svc.get("service_id") == service_id:
                 return svc
@@ -581,7 +584,7 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> tuple[bool, bool]:
                 teks_bersih = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
                 aria_label = re.sub(r"\s+", " ", (el.get_attribute("aria-label") or "").strip())
                 gabungan = f"{teks_bersih} {aria_label}".strip()
-                if re.match(r"^(Following|Mengikuti|Requested|Diminta)(\b|\s|\$)", gabungan, re.I):
+                if re.match(r"^(Following|Mengikuti|Requested|Diminta)(\b|\s|$)", gabungan, re.I):
                     print(f"[INFO] Akun sudah berstatus '{gabungan}'.")
                     jeda_acak(1.0, 2.0)
                     return True, False
@@ -595,8 +598,8 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> tuple[bool, bool]:
                     continue
                 teks_bersih = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
                 aria_label = re.sub(r"\s+", " ", (el.get_attribute("aria-label") or "").strip())
-                cocok_teks = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|\$)", teks_bersih, re.I))
-                cocok_aria = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|\$)", aria_label, re.I))
+                cocok_teks = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|$)", teks_bersih, re.I))
+                cocok_aria = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|$)", aria_label, re.I))
                 if cocok_teks or cocok_aria:
                     label_klik = teks_bersih or aria_label
                     jeda_acak(1.5, 3.0)
@@ -715,7 +718,7 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> tuple[bool, bool]:
 
 
 def klik_lanjutkan_jika_ada(page) -> bool:
-    btn = page.get_by_role("button", name=re.compile(r"^\s*Lanjutkan\s*\$", re.I))
+    btn = page.get_by_role("button", name=re.compile(r"^\s*Lanjutkan\s*$", re.I))
     if btn.count() > 0 and btn.first.is_visible() and btn.first.is_enabled():
         jeda_acak(1.0, 2.0)
         btn.first.click()
@@ -786,6 +789,224 @@ def jalankan() -> None:
     status_aktif = "Berjalan"
     pendapatan_terakhir = "Belum terdeteksi"
 
+    print("[INIT] Memulai bot PR.SOCIAL...")
     _stop_poller.clear()
     poller_thread = threading.Thread(target=loop_poller_telegram, daemon=True)
-    poller_thread.start
+    poller_thread.start()
+
+    svc = cek_layanan_api(TARGET_SERVICE_ID)
+    min_delay_periksa = 15
+    if svc:
+        min_delay_periksa = max(5, int(svc.get("delay", 15)))
+        print(
+            f"[API] {svc.get('name')} | available={svc.get('available')} | "
+            f"queued={svc.get('queued')} | delay={min_delay_periksa}s"
+        )
+        if int(svc.get("available", 0)) <= 0:
+            print("[INFO] Tidak ada slot tugas tersedia di API saat ini.")
+            kirim_status_dan_pendapatan("Berjalan", pendapatan_terakhir, paksa=True)
+            _stop_poller.set()
+            return
+    else:
+        print("[API] Data layanan tidak tersedia/token belum valid, tetap mencoba membuka halaman tugas...")
+
+    print(f"[INFO] Mode tanpa popup (headless): {HEADLESS_NO_POPUP}")
+
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=HEADLESS_NO_POPUP,
+            )
+
+            terapkan_cookies_ke_context(context)
+            _cookies_updated.clear()
+
+            page = context.pages[0] if context.pages else context.new_page()
+            print(f"[INFO] Membuka {TASKS_URL} ...")
+            page.goto(TASKS_URL, wait_until="domcontentloaded", timeout=30000)
+            jeda_acak(2.0, 3.5)
+
+            pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
+            kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir, paksa=True)
+
+            if "login" in page.url.lower():
+                status_aktif = "Error"
+                pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
+                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
+                if HEADLESS_NO_POPUP:
+                    print("[WARN] Diarahkan ke halaman login pada mode headless. Perbarui cookies_pr.json.")
+                    context.close()
+                    return
+                input("Selesaikan login manual jika perlu, lalu tekan Enter...")
+                page.goto(TASKS_URL, wait_until="domcontentloaded", timeout=30000)
+                status_aktif = "Berjalan"
+                pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
+                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
+
+            while True:
+                try:
+                    if _cookies_updated.is_set():
+                        _cookies_updated.clear()
+                        terapkan_cookies_ke_context(context)
+                        print("[COOKIES] Cookie baru diterapkan dari Telegram, me-reload halaman...")
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=30000)
+                            jeda_acak(2.0, 3.5)
+                        except Exception:
+                            pass
+                        continue
+
+                    if page.get_by_text(re.compile(r"Semua slot sudah terisi", re.I)).is_visible():
+                        if tunggu_dan_klik_berikutnya(page):
+                            jeda_acak(1.5, 2.5)
+                            continue
+
+                    if page.get_by_text(re.compile(r"Sedang ditinjau", re.I)).is_visible():
+                        if tunggu_dan_klik_berikutnya(page):
+                            jeda_acak(2.0, 3.5)
+                            continue
+
+                    if page.get_by_text(re.compile(r"Sedang dikerjakan", re.I)).is_visible():
+                        print("\n[DAPAT TUGAS] Status: Sedang dikerjakan.")
+                        jenis_tugas = deteksi_jenis_tugas_pr(page)
+                        target_url = ambil_url_target_ig(page)
+
+                        if target_url:
+                            print(f"Jenis: {jenis_tugas} | Target: {target_url}")
+
+                            if target_url in skipped_targets:
+                                print(f"[SKIP] {target_url} sudah ditandai gagal sebelumnya.")
+                                if lewati_atau_batal_tugas(page, simpan_shot=False):
+                                    continue
+                                tidur = random.randint(STUCK_SLEEP_MIN, STUCK_SLEEP_MAX)
+                                time.sleep(tidur)
+                                page.reload(wait_until="domcontentloaded", timeout=30000)
+                                jeda_acak(2.0, 4.0)
+                                continue
+
+                            repeat_counts[target_url] = repeat_counts.get(target_url, 0) + 1
+                            if repeat_counts[target_url] > MAX_REPEAT_SAME_TARGET:
+                                print(f"[WARN] Target {target_url} berulang {repeat_counts[target_url]}x. Melewati.")
+                                skipped_targets.add(target_url)
+                                catat_skip_target(target_url)
+                                lewati_atau_batal_tugas(page, simpan_shot=True)
+                                continue
+
+                        klik_lanjutkan_jika_ada(page)
+
+                        berhasil_aksi = False
+                        kena_rate_limit = False
+                        if target_url:
+                            if jenis_tugas == "like":
+                                if AUTO_LIKE_ENABLED:
+                                    berhasil_aksi, kena_rate_limit = like_otomatis_ig(context, page, target_url)
+                                else:
+                                    print("[INFO] AUTO_LIKE_ENABLED nonaktif, melewati tugas like.")
+                            else:
+                                if AUTO_FOLLOW_ENABLED:
+                                    berhasil_aksi, kena_rate_limit = follow_otomatis_ig(context, page, target_url)
+                                else:
+                                    print("[INFO] AUTO_FOLLOW_ENABLED nonaktif, melewati tugas follow.")
+
+                        if kena_rate_limit:
+                            rate_limit_hits += 1
+                            lewati_atau_batal_tugas(page, simpan_shot=False)
+                            if rate_limit_hits >= MAX_RATE_LIMIT_HITS:
+                                status_aktif = "RateLimit"
+                                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir, paksa=True)
+                                cooldown = random.randint(RATE_LIMIT_COOLDOWN_MIN, RATE_LIMIT_COOLDOWN_MAX)
+                                print(
+                                    f"[COOLDOWN] Terkena batas aksi {rate_limit_hits}x. "
+                                    f"Istirahat {cooldown} detik agar akun IG aman..."
+                                )
+                                time.sleep(cooldown)
+                                rate_limit_hits = 0
+                                status_aktif = "Berjalan"
+                                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir, paksa=True)
+                            continue
+
+                        if not berhasil_aksi:
+                            if target_url:
+                                skipped_targets.add(target_url)
+                                catat_skip_target(target_url)
+                            if not lewati_atau_batal_tugas(page, simpan_shot=True):
+                                tidur = random.randint(STUCK_SLEEP_MIN, STUCK_SLEEP_MAX)
+                                print(
+                                    f"[WARN] Tombol Lewati/Batal tidak ditemukan. "
+                                    f"Tidur {tidur} detik lalu reload..."
+                                )
+                                time.sleep(tidur)
+                                try:
+                                    page.reload(wait_until="domcontentloaded", timeout=30000)
+                                except Exception:
+                                    pass
+                            continue
+
+                        rate_limit_hits = 0
+                        jeda_acak(4.0, 8.0)
+
+                        btn_periksa = page.get_by_role("button", name=re.compile(r"^Periksa", re.I))
+                        max_tunggu = max(30, min_delay_periksa + 15)
+                        for _ in range(max_tunggu):
+                            if btn_periksa.count() > 0:
+                                teks_btn = btn_periksa.first.inner_text().strip()
+                                if "dalam" not in teks_btn.lower() and not btn_periksa.first.is_disabled():
+                                    btn_periksa.first.click()
+                                    print("[OK] Tombol 'Periksa' diklik.")
+                                    with _state_lock:
+                                        _runtime["tugas_selesai_sesi"] += 1
+                                    jeda_acak(2.5, 4.5)
+                                    break
+                            time.sleep(1)
+
+                        jeda_acak(3.0, 6.0)
+                        pendapatan_baru = ambil_pendapatan_hari_ini(page)
+                        if pendapatan_baru != "Belum terdeteksi":
+                            pendapatan_terakhir = pendapatan_baru
+                        kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
+                        continue
+
+                    btn_mulai = page.get_by_role("button", name=re.compile(r"Mulai\s*·\s*\$", re.I))
+                    if btn_mulai.count() > 0 and btn_mulai.first.is_visible():
+                        print(f"[INFO] Mengklik: {btn_mulai.first.inner_text().strip()}")
+                        jeda_acak(1.5, 3.0)
+                        btn_mulai.first.click()
+                        jeda_acak(2.0, 3.5)
+                        continue
+
+                    # Jika mode realtime aktif, cek update status/pendapatan sesuai interval
+                    with _state_lock:
+                        rt_on = _runtime["realtime_aktif"]
+                    if rt_on:
+                        pendapatan_baru = ambil_pendapatan_hari_ini(page)
+                        if pendapatan_baru != "Belum terdeteksi":
+                            pendapatan_terakhir = pendapatan_baru
+                        kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
+
+                    time.sleep(2.0)
+
+                except KeyboardInterrupt:
+                    print("\nDihentikan oleh pengguna.")
+                    kirim_status_dan_pendapatan("Dihentikan", pendapatan_terakhir, paksa=True)
+                    break
+                except PlaywrightTimeout:
+                    print("[WARN] Timeout menunggu elemen, mencoba ulang...")
+                    time.sleep(2)
+                except Exception as e:
+                    print(f"[ERROR] {e}")
+                    status_aktif = "Error"
+                    kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
+                    if HEADLESS_NO_POPUP:
+                        break
+                    pilihan = input("Tekan Enter untuk lanjut atau ketik 'q' untuk keluar: ").strip().lower()
+                    if pilihan == "q":
+                        break
+
+            context.close()
+    finally:
+        _stop_poller.set()
+
+
+if __name__ == "__main__":
+    jalankan()
