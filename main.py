@@ -56,8 +56,11 @@ HEADLESS_NO_POPUP = os.getenv("HEADLESS_NO_POPUP", "true").strip().lower() in ("
 AUTO_FOLLOW_ENABLED = os.getenv("AUTO_FOLLOW_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 AUTO_LIKE_ENABLED = os.getenv("AUTO_LIKE_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 MAX_REPEAT_SAME_TARGET = int(os.getenv("MAX_REPEAT_SAME_TARGET", "2"))
-STUCK_SLEEP_MIN = int(os.getenv("STUCK_SLEEP_MIN", "60"))
-STUCK_SLEEP_MAX = int(os.getenv("STUCK_SLEEP_MAX", "120"))
+STUCK_SLEEP_MIN = int(os.getenv("STUCK_SLEEP_MIN", "20"))
+STUCK_SLEEP_MAX = int(os.getenv("STUCK_SLEEP_MAX", "40"))
+RATE_LIMIT_COOLDOWN_MIN = int(os.getenv("RATE_LIMIT_COOLDOWN_MIN", "300"))
+RATE_LIMIT_COOLDOWN_MAX = int(os.getenv("RATE_LIMIT_COOLDOWN_MAX", "600"))
+MAX_RATE_LIMIT_HITS = int(os.getenv("MAX_RATE_LIMIT_HITS", "3"))
 
 _state_lock = threading.Lock()
 _runtime = {
@@ -74,6 +77,7 @@ _last_tele_hash = ""
 _last_tele_ts = 0.0
 _last_update_id = 0
 _stop_poller = threading.Event()
+_cookies_updated = threading.Event()
 
 
 def simpan_state_harian(tanggal: str, status: str, pendapatan_hari_ini: str, tugas_selesai: int) -> None:
@@ -172,10 +176,73 @@ def cek_layanan_api(service_id: int = TARGET_SERVICE_ID) -> dict | None:
     return None
 
 
+def simpan_dan_validasi_cookies(raw_teks: str, tujuan_file: Path) -> tuple[bool, str]:
+    teks = (raw_teks or "").strip()
+    if not teks:
+        return False, "Isi cookie kosong."
+
+    try:
+        data = json.loads(teks)
+        if not isinstance(data, list) or len(data) == 0:
+            return False, "Format JSON harus berupa list/array cookie yang tidak kosong."
+        valid_items = [x for x in data if isinstance(x, dict) and x.get("name")]
+        if not valid_items:
+            return False, "Tidak ada item cookie valid (field 'name' tidak ditemukan)."
+        tujuan_file.write_text(json.dumps(valid_items, indent=2), encoding="utf-8")
+        _cookies_updated.set()
+        return True, f"Berhasil menyimpan {len(valid_items)} cookie ke {tujuan_file.name}."
+    except json.JSONDecodeError:
+        pairs = []
+        for bagian in re.split(r"[;\n]+", teks):
+            bagian = bagian.strip()
+            if "=" not in bagian:
+                continue
+            k, v = bagian.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                domain = ".instagram.com" if tujuan_file == IG_COOKIES_FILE else ".pr.social"
+                pairs.append({"name": k, "value": v, "domain": domain, "path": "/"})
+        if not pairs:
+            return False, "Format bukan JSON valid dan bukan pasangan 'key=value'."
+        tujuan_file.write_text(json.dumps(pairs, indent=2), encoding="utf-8")
+        _cookies_updated.set()
+        return True, f"Berhasil menyimpan {len(pairs)} cookie ke {tujuan_file.name}."
+
+
+def unduh_dokumen_telegram(doc_obj: dict) -> str | None:
+    file_id = doc_obj.get("file_id")
+    if not file_id or not TELE_BOT_TOKEN:
+        return None
+    try:
+        meta_url = f"https://api.telegram.org/bot{TELE_BOT_TOKEN}/getFile?file_id={parse.quote(str(file_id))}"
+        with request.urlopen(meta_url, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+        file_path = ((meta.get("result") or {}).get("file_path") or "").strip()
+        if not file_path:
+            return None
+        dl_url = f"https://api.telegram.org/file/bot{TELE_BOT_TOKEN}/{file_path}"
+        with request.urlopen(dl_url, timeout=20) as fresp:
+            return fresp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        print(f"[TELE DOC ERROR] {e}")
+        return None
+
+
 def tangani_perintah_menu(teks_pesan: str) -> str | None:
-    cmd = (teks_pesan or "").strip().lower()
+    raw_teks = (teks_pesan or "").strip()
+    cmd = raw_teks.lower()
     if not cmd.startswith("#"):
         return None
+
+    if cmd.startswith("#setig "):
+        payload = raw_teks[7:].strip()
+        _, pesan = simpan_dan_validasi_cookies(payload, IG_COOKIES_FILE)
+        return pesan
+
+    if cmd.startswith("#setpr "):
+        payload = raw_teks[7:].strip()
+        _, pesan = simpan_dan_validasi_cookies(payload, PR_COOKIES_FILE)
+        return pesan
 
     if cmd == "#status":
         with _state_lock:
@@ -238,6 +305,9 @@ def tangani_perintah_menu(teks_pesan: str) -> str | None:
             "#pantau realtime — toggle pantau realtime\n"
             "#slot — cek slot & delay API layanan\n"
             "#skip — daftar target yang dilewati/dibatasi\n"
+            "#setig <cookie/json> — update cookie IG\n"
+            "#setpr <cookie/json> — update cookie PR.SOCIAL\n"
+            "(Bisa juga kirim file .json/.txt dengan caption 'ig' atau 'pr')\n"
             "#bantuan — tampilkan menu ini"
         )
 
@@ -245,7 +315,7 @@ def tangani_perintah_menu(teks_pesan: str) -> str | None:
 
 
 def loop_poller_telegram() -> None:
-    """Pantau pesan masuk berawalan '#' dari CHAT_ID yang diizinkan."""
+    """Pantau pesan masuk berawalan '#' atau file cookie dari CHAT_ID yang diizinkan."""
     global _last_update_id
     if not TELE_BOT_TOKEN or not TELE_CHAT_ID:
         return
@@ -277,9 +347,28 @@ def loop_poller_telegram() -> None:
                     msg = upd.get("message") or upd.get("edited_message") or {}
                     chat = msg.get("chat") or {}
                     chat_id_str = str(chat.get("id", "")).strip()
-                    teks = (msg.get("text") or "").strip()
+                    if chat_id_str != TELE_CHAT_ID:
+                        continue
 
-                    if chat_id_str == TELE_CHAT_ID and teks.startswith("#"):
+                    doc = msg.get("document")
+                    if isinstance(doc, dict):
+                        caption = (msg.get("caption") or "").lower()
+                        fname = (doc.get("file_name") or "").lower()
+                        tujuan = (
+                            PR_COOKIES_FILE
+                            if ("pr" in caption or "cookies_pr" in fname or fname.endswith("_pr.json"))
+                            else IG_COOKIES_FILE
+                        )
+                        konten = unduh_dokumen_telegram(doc)
+                        if konten is None:
+                            kirim_pesan_langsung("Gagal mengunduh file cookie dari Telegram.")
+                        else:
+                            _, pesan = simpan_dan_validasi_cookies(konten, tujuan)
+                            kirim_pesan_langsung(pesan)
+                        continue
+
+                    teks = (msg.get("text") or "").strip()
+                    if teks.startswith("#"):
                         balasan = tangani_perintah_menu(teks)
                         if balasan:
                             kirim_pesan_langsung(balasan)
@@ -304,6 +393,23 @@ def ambil_pendapatan_hari_ini(page) -> str:
 
 def jeda_acak(min_detik: float = 1.5, max_detik: float = 3.5) -> None:
     time.sleep(random.uniform(min_detik, max_detik))
+
+
+def ada_peringatan_rate_limit_ig(ig_page) -> bool:
+    """Deteksi apakah halaman/dialog IG menampilkan batas aksi sementara atau checkpoint."""
+    try:
+        teks_halaman = ig_page.locator("body").inner_text(timeout=2000)
+    except Exception:
+        teks_halaman = ""
+
+    return bool(
+        re.search(
+            r"(limit\s+how\s+often|try\s+again\s+later|action\s+blocked|temporarily\s+blocked|"
+            r"coba\s+lagi\s+nanti|kami\s+membatasi|dibatasi\s+sementara|choose\s+a\s+way\s+to\s+recover)",
+            teks_halaman,
+            re.I,
+        )
+    )
 
 
 def muat_cookies_domain(path: Path, default_url: str) -> list[dict]:
@@ -339,6 +445,16 @@ def muat_cookies_domain(path: Path, default_url: str) -> list[dict]:
             cookie["sameSite"] = same_site.capitalize()
         cleaned.append(cookie)
     return cleaned
+
+
+def terapkan_cookies_ke_context(context) -> None:
+    pr_cookies = muat_cookies_domain(PR_COOKIES_FILE, TASKS_URL)
+    if pr_cookies:
+        context.add_cookies(pr_cookies)
+
+    ig_cookies = muat_cookies_domain(IG_COOKIES_FILE, IG_URL)
+    if ig_cookies:
+        context.add_cookies(ig_cookies)
 
 
 def normalisasi_url_ig(raw_url: str) -> str:
@@ -425,7 +541,8 @@ def ambil_url_target_ig(page) -> str:
     return ""
 
 
-def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
+def follow_otomatis_ig(context, pr_page, target_url: str) -> tuple[bool, bool]:
+    """Kembalikan (berhasil, kena_rate_limit)."""
     ig_page = context.new_page()
     try:
         print(f"[AUTO-FOLLOW] Membuka {target_url} ...")
@@ -434,7 +551,11 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
 
         if "accounts/login" in ig_page.url.lower():
             print("[WARN] Akun Instagram diarahkan ke halaman login.")
-            return False
+            return False, False
+
+        if ada_peringatan_rate_limit_ig(ig_page):
+            print("[WARN] Akun Instagram terkena batas aksi / checkpoint.")
+            return False, True
 
         teks_halaman = ""
         try:
@@ -448,7 +569,7 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
             re.I,
         ):
             print("[WARN] Profil Instagram dibatasi (restricted/age-gated) atau tidak tersedia.")
-            return False
+            return False, False
 
         tombol_semua = ig_page.locator("button, [role='button']")
 
@@ -458,10 +579,12 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
                 if not el.is_visible():
                     continue
                 teks_bersih = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
-                if re.match(r"^(Following|Mengikuti|Requested|Diminta)(\b|\s|$)", teks_bersih, re.I):
-                    print(f"[INFO] Akun sudah berstatus '{teks_bersih}'.")
+                aria_label = re.sub(r"\s+", " ", (el.get_attribute("aria-label") or "").strip())
+                gabungan = f"{teks_bersih} {aria_label}".strip()
+                if re.match(r"^(Following|Mengikuti|Requested|Diminta)(\b|\s|\$)", gabungan, re.I):
+                    print(f"[INFO] Akun sudah berstatus '{gabungan}'.")
                     jeda_acak(1.0, 2.0)
-                    return True
+                    return True, False
             except Exception:
                 continue
 
@@ -471,13 +594,20 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
                 if not el.is_visible() or not el.is_enabled():
                     continue
                 teks_bersih = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
-                if re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|$)", teks_bersih, re.I):
-                    jeda_acak(1.2, 2.5)
+                aria_label = re.sub(r"\s+", " ", (el.get_attribute("aria-label") or "").strip())
+                cocok_teks = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|\$)", teks_bersih, re.I))
+                cocok_aria = bool(re.match(r"^(Follow|Follow Back|Ikuti|Ikuti Balik)(\b|\s|\$)", aria_label, re.I))
+                if cocok_teks or cocok_aria:
+                    label_klik = teks_bersih or aria_label
+                    jeda_acak(1.5, 3.0)
                     el.scroll_into_view_if_needed()
                     el.click()
-                    print(f"[OK] Mengklik '{teks_bersih}' pada {target_url}.")
-                    jeda_acak(2.5, 4.0)
-                    return True
+                    print(f"[OK] Mengklik '{label_klik}' pada {target_url}.")
+                    jeda_acak(3.0, 5.0)
+                    if ada_peringatan_rate_limit_ig(ig_page):
+                        print("[WARN] Muncul batas aksi / checkpoint setelah mengklik Follow.")
+                        return False, True
+                    return True, False
             except Exception:
                 continue
 
@@ -487,10 +617,10 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
             pass
 
         print("[WARN] Tombol Follow/Ikuti tidak ditemukan atau perlu cek manual.")
-        return False
+        return False, False
     except Exception as e:
         print(f"[WARN] Gagal auto-follow otomatis: {e}")
-        return False
+        return False, False
     finally:
         try:
             ig_page.close()
@@ -500,7 +630,8 @@ def follow_otomatis_ig(context, pr_page, target_url: str) -> bool:
             pr_page.bring_to_front()
 
 
-def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
+def like_otomatis_ig(context, pr_page, target_url: str) -> tuple[bool, bool]:
+    """Kembalikan (berhasil, kena_rate_limit)."""
     ig_page = context.new_page()
     try:
         print(f"[AUTO-LIKE] Membuka {target_url} ...")
@@ -509,7 +640,11 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
 
         if "accounts/login" in ig_page.url.lower():
             print("[WARN] Akun Instagram diarahkan ke halaman login.")
-            return False
+            return False, False
+
+        if ada_peringatan_rate_limit_ig(ig_page):
+            print("[WARN] Akun Instagram terkena batas aksi / checkpoint.")
+            return False, True
 
         teks_halaman = ""
         try:
@@ -523,7 +658,7 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
             re.I,
         ):
             print("[WARN] Postingan/akun Instagram tidak tersedia atau privat.")
-            return False
+            return False, False
 
         sudah_like = ig_page.locator(
             "svg[aria-label='Unlike'], svg[aria-label='Batalkan suka']"
@@ -534,7 +669,7 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
                 if svg_el.is_visible():
                     print("[INFO] Postingan sudah berstatus Like.")
                     jeda_acak(1.0, 2.0)
-                    return True
+                    return True, False
             except Exception:
                 continue
 
@@ -548,12 +683,15 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
                     continue
                 btn_parent = svg_el.locator("xpath=ancestor::*[@role='button' or self::button][1]")
                 target_klik = btn_parent if btn_parent.count() > 0 else svg_el
-                jeda_acak(1.2, 2.5)
+                jeda_acak(1.5, 3.0)
                 target_klik.scroll_into_view_if_needed()
                 target_klik.click()
                 print(f"[OK] Mengklik Like pada {target_url}.")
-                jeda_acak(2.5, 4.0)
-                return True
+                jeda_acak(3.0, 5.0)
+                if ada_peringatan_rate_limit_ig(ig_page):
+                    print("[WARN] Muncul batas aksi / checkpoint setelah mengklik Like.")
+                    return False, True
+                return True, False
             except Exception:
                 continue
 
@@ -563,10 +701,10 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
             pass
 
         print("[WARN] Tombol Like tidak ditemukan.")
-        return False
+        return False, False
     except Exception as e:
         print(f"[WARN] Gagal auto-like otomatis: {e}")
-        return False
+        return False, False
     finally:
         try:
             ig_page.close()
@@ -577,7 +715,7 @@ def like_otomatis_ig(context, pr_page, target_url: str) -> bool:
 
 
 def klik_lanjutkan_jika_ada(page) -> bool:
-    btn = page.get_by_role("button", name=re.compile(r"^\s*Lanjutkan\s*$", re.I))
+    btn = page.get_by_role("button", name=re.compile(r"^\s*Lanjutkan\s*\$", re.I))
     if btn.count() > 0 and btn.first.is_visible() and btn.first.is_enabled():
         jeda_acak(1.0, 2.0)
         btn.first.click()
@@ -590,19 +728,27 @@ def klik_lanjutkan_jika_ada(page) -> bool:
 def lewati_atau_batal_tugas(page, simpan_shot: bool = True) -> bool:
     klik_lanjutkan_jika_ada(page)
 
-    pola = re.compile(r"(Tugas berikutnya|Lewati|Batalkan|Batal|Skip|Cancel)", re.I)
-    kandidat = page.locator("button, [role='button'], a").filter(has_text=pola)
+    pola = re.compile(
+        r"(tugas\s*berikutnya|lewati|batalkan|batal|skip|cancel|tolak|abaikan)",
+        re.I,
+    )
+    kandidat = page.locator("button, [role='button'], a")
     for i in range(kandidat.count()):
         try:
             el = kandidat.nth(i)
-            if el.is_visible() and el.is_enabled():
-                teks = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
-                if re.fullmatch(r"Lanjutkan", teks, re.I):
-                    continue
+            if not el.is_visible() or not el.is_enabled():
+                continue
+            teks = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
+            aria = re.sub(r"\s+", " ", (el.get_attribute("aria-label") or "").strip())
+            title = re.sub(r"\s+", " ", (el.get_attribute("title") or "").strip())
+            gabungan = f"{teks} {aria} {title}".strip()
+            if re.fullmatch(r"Lanjutkan", gabungan, re.I):
+                continue
+            if pola.search(gabungan):
                 jeda_acak(1.0, 2.0)
                 el.scroll_into_view_if_needed()
                 el.click()
-                print(f"[INFO] Mengklik '{teks}' untuk melewati/membatalkan tugas.")
+                print(f"[INFO] Mengklik '{teks or aria or title}' untuk melewati/membatalkan tugas.")
                 jeda_acak(2.0, 3.5)
                 return True
         except Exception:
@@ -636,192 +782,10 @@ def catat_skip_target(url: str) -> None:
 def jalankan() -> None:
     repeat_counts: dict[str, int] = {}
     skipped_targets: set[str] = set()
+    rate_limit_hits = 0
     status_aktif = "Berjalan"
     pendapatan_terakhir = "Belum terdeteksi"
 
     _stop_poller.clear()
     poller_thread = threading.Thread(target=loop_poller_telegram, daemon=True)
-    poller_thread.start()
-
-    svc = cek_layanan_api(TARGET_SERVICE_ID)
-    min_delay_periksa = 15
-    if svc:
-        min_delay_periksa = max(5, int(svc.get("delay", 15)))
-        print(
-            f"[API] {svc.get('name')} | available={svc.get('available')} | "
-            f"queued={svc.get('queued')} | delay={min_delay_periksa}s"
-        )
-        if int(svc.get("available", 0)) <= 0:
-            print("[INFO] Tidak ada slot tugas tersedia di API saat ini.")
-            kirim_status_dan_pendapatan("Berjalan", pendapatan_terakhir, paksa=True)
-            _stop_poller.set()
-            return
-
-    print(f"[INFO] Mode tanpa popup (headless): {HEADLESS_NO_POPUP}")
-
-    try:
-        with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
-                headless=HEADLESS_NO_POPUP,
-            )
-
-            pr_cookies = muat_cookies_domain(PR_COOKIES_FILE, TASKS_URL)
-            if pr_cookies:
-                context.add_cookies(pr_cookies)
-
-            ig_cookies = muat_cookies_domain(IG_COOKIES_FILE, IG_URL)
-            if ig_cookies:
-                context.add_cookies(ig_cookies)
-
-            page = context.pages[0] if context.pages else context.new_page()
-            print(f"[INFO] Membuka {TASKS_URL} ...")
-            page.goto(TASKS_URL, wait_until="domcontentloaded", timeout=30000)
-            jeda_acak(2.0, 3.5)
-
-            pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
-            kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir, paksa=True)
-
-            if "login" in page.url.lower():
-                status_aktif = "Error"
-                pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
-                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
-                if HEADLESS_NO_POPUP:
-                    context.close()
-                    return
-                input("Selesaikan login manual jika perlu, lalu tekan Enter...")
-                page.goto(TASKS_URL, wait_until="domcontentloaded", timeout=30000)
-                status_aktif = "Berjalan"
-                pendapatan_terakhir = ambil_pendapatan_hari_ini(page)
-                kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
-
-            while True:
-                try:
-                    if page.get_by_text(re.compile(r"Semua slot sudah terisi", re.I)).is_visible():
-                        if tunggu_dan_klik_berikutnya(page):
-                            jeda_acak(1.5, 2.5)
-                            continue
-
-                    if page.get_by_text(re.compile(r"Sedang ditinjau", re.I)).is_visible():
-                        if tunggu_dan_klik_berikutnya(page):
-                            jeda_acak(2.0, 3.5)
-                            continue
-
-                    if page.get_by_text(re.compile(r"Sedang dikerjakan", re.I)).is_visible():
-                        print("\n[DAPAT TUGAS] Status: Sedang dikerjakan.")
-                        jenis_tugas = deteksi_jenis_tugas_pr(page)
-                        target_url = ambil_url_target_ig(page)
-
-                        if target_url:
-                            print(f"Jenis: {jenis_tugas} | Target: {target_url}")
-
-                            if target_url in skipped_targets:
-                                print(f"[SKIP] {target_url} sudah ditandai gagal sebelumnya.")
-                                if lewati_atau_batal_tugas(page, simpan_shot=False):
-                                    continue
-                                tidur = random.randint(STUCK_SLEEP_MIN, STUCK_SLEEP_MAX)
-                                time.sleep(tidur)
-                                page.reload(wait_until="domcontentloaded", timeout=30000)
-                                jeda_acak(2.0, 4.0)
-                                continue
-
-                            repeat_counts[target_url] = repeat_counts.get(target_url, 0) + 1
-                            if repeat_counts[target_url] > MAX_REPEAT_SAME_TARGET:
-                                print(f"[WARN] Target {target_url} berulang {repeat_counts[target_url]}x. Melewati.")
-                                skipped_targets.add(target_url)
-                                catat_skip_target(target_url)
-                                lewati_atau_batal_tugas(page, simpan_shot=True)
-                                continue
-
-                        klik_lanjutkan_jika_ada(page)
-
-                        berhasil_aksi = False
-                        if target_url:
-                            if jenis_tugas == "like":
-                                if AUTO_LIKE_ENABLED:
-                                    berhasil_aksi = like_otomatis_ig(context, page, target_url)
-                                else:
-                                    print("[INFO] AUTO_LIKE_ENABLED nonaktif, melewati tugas like.")
-                            else:
-                                if AUTO_FOLLOW_ENABLED:
-                                    berhasil_aksi = follow_otomatis_ig(context, page, target_url)
-                                else:
-                                    print("[INFO] AUTO_FOLLOW_ENABLED nonaktif, melewati tugas follow.")
-
-                        if not berhasil_aksi:
-                            if target_url:
-                                skipped_targets.add(target_url)
-                                catat_skip_target(target_url)
-                            if not lewati_atau_batal_tugas(page, simpan_shot=True):
-                                tidur = random.randint(STUCK_SLEEP_MIN, STUCK_SLEEP_MAX)
-                                print(
-                                    f"[WARN] Tombol Lewati/Batal tidak ditemukan. "
-                                    f"Tidur {tidur} detik sebelum cek ulang..."
-                                )
-                                time.sleep(tidur)
-                            continue
-
-                        btn_periksa = page.get_by_role("button", name=re.compile(r"^Periksa", re.I))
-                        max_tunggu = max(30, min_delay_periksa + 15)
-                        for _ in range(max_tunggu):
-                            if btn_periksa.count() > 0:
-                                teks_btn = btn_periksa.first.inner_text().strip()
-                                if "dalam" not in teks_btn.lower() and not btn_periksa.first.is_disabled():
-                                    btn_periksa.first.click()
-                                    print("[OK] Tombol 'Periksa' diklik.")
-                                    with _state_lock:
-                                        _runtime["tugas_selesai_sesi"] += 1
-                                    jeda_acak(2.0, 3.5)
-                                    break
-                            time.sleep(1)
-
-                        jeda_acak(2.0, 4.5)
-                        pendapatan_baru = ambil_pendapatan_hari_ini(page)
-                        if pendapatan_baru != "Belum terdeteksi":
-                            pendapatan_terakhir = pendapatan_baru
-                        kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
-                        continue
-
-                    btn_mulai = page.get_by_role("button", name=re.compile(r"Mulai\s*·\s*\$", re.I))
-                    if btn_mulai.count() > 0 and btn_mulai.first.is_visible():
-                        print(f"[INFO] Mengklik: {btn_mulai.first.inner_text().strip()}")
-                        jeda_acak(1.0, 2.0)
-                        btn_mulai.first.click()
-                        jeda_acak(1.5, 2.5)
-                        continue
-
-                    # Jika mode realtime aktif, cek update status/pendapatan sesuai interval
-                    with _state_lock:
-                        rt_on = _runtime["realtime_aktif"]
-                    if rt_on:
-                        pendapatan_baru = ambil_pendapatan_hari_ini(page)
-                        if pendapatan_baru != "Belum terdeteksi":
-                            pendapatan_terakhir = pendapatan_baru
-                        kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
-
-                    time.sleep(1.5)
-
-                except KeyboardInterrupt:
-                    print("\nDihentikan oleh pengguna.")
-                    kirim_status_dan_pendapatan("Dihentikan", pendapatan_terakhir, paksa=True)
-                    break
-                except PlaywrightTimeout:
-                    print("[WARN] Timeout menunggu elemen, mencoba ulang...")
-                    time.sleep(2)
-                except Exception as e:
-                    print(f"[ERROR] {e}")
-                    status_aktif = "Error"
-                    kirim_status_dan_pendapatan(status_aktif, pendapatan_terakhir)
-                    if HEADLESS_NO_POPUP:
-                        break
-                    pilihan = input("Tekan Enter untuk lanjut atau ketik 'q' untuk keluar: ").strip().lower()
-                    if pilihan == "q":
-                        break
-
-            context.close()
-    finally:
-        _stop_poller.set()
-
-
-if __name__ == "__main__":
-    jalankan()
+    poller_thread.start
