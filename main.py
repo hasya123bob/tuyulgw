@@ -209,7 +209,6 @@ def terapkan_slot_ke_file_cookie(nama_slot: str | None = None) -> str:
 
 
 def update_cookie_slot(nama_slot: str, jenis: str, raw_teks: str) -> tuple[bool, str]:
-    """Update cookie 'pr' atau 'ig' untuk slot tertentu satu per satu."""
     nama = (nama_slot or "").strip() or "slot_baru"
     domain_def = ".pr.social" if jenis == "pr" else ".instagram.com"
     ok, hasil = parse_raw_cookies(raw_teks, domain_def)
@@ -400,7 +399,6 @@ def kirim_status_dan_pendapatan(
     saldo: str | None = None,
     paksa: bool = False,
 ) -> None:
-    """Hapus pesan status lama di Telegram, lalu kirim pesan status terbaru."""
     global _last_tele_hash, _last_tele_ts
 
     tanggal_ini = datetime.now().strftime("%Y-%m-%d")
@@ -783,7 +781,6 @@ def loop_poller_telegram() -> None:
 
 
 def ambil_saldo(page) -> str:
-    """Ambil nominal saldo akun PR.SOCIAL (mis. $1.2345)."""
     try:
         body_text = page.locator("body").inner_text(timeout=2000)
         match = re.search(
@@ -834,7 +831,6 @@ def ada_peringatan_rate_limit_ig(ig_page) -> bool:
 
 
 def periksa_sesi_ig_aktif(context, pr_page) -> tuple[bool, str]:
-    """Pastikan cookie IG benar-benar login dan tidak redirect ke login/checkpoint."""
     ig_page = context.new_page()
     try:
         ig_page.goto(IG_SESSION_CHECK_URL, wait_until="domcontentloaded", timeout=25000)
@@ -1490,17 +1486,17 @@ def jalankan() -> None:
                         time.sleep(3.0)
                         continue
 
-                    if page.get_by_text(re.compile(r"Semua slot sudah terisi", re.I)).is_visible():
+                    if page.get_by_text(re.compile(r"Semua slot sudah terisi", re.I)).first.is_visible():
                         if tunggu_dan_klik_berikutnya(page):
                             jeda_acak(1.5, 2.5)
                             continue
 
-                    if page.get_by_text(re.compile(r"Sedang ditinjau", re.I)).is_visible():
+                    if page.get_by_text(re.compile(r"Sedang ditinjau", re.I)).first.is_visible():
                         if tunggu_dan_klik_berikutnya(page):
                             jeda_acak(2.0, 3.5)
                             continue
 
-                    if page.get_by_text(re.compile(r"Sedang dikerjakan", re.I)).is_visible():
+                    if page.get_by_text(re.compile(r"Sedang dikerjakan", re.I)).first.is_visible():
                         jenis_tugas = deteksi_jenis_tugas_pr(page)
                         target_url = ambil_url_target_ig(page)
                         catat_log(f"[DAPAT TUGAS] Jenis: {jenis_tugas} | Target: {target_url or 'tidak terdeteksi'}")
